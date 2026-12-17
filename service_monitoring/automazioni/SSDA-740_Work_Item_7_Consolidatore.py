@@ -3,7 +3,7 @@ import logging
 import os
 import socket
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import gspread
 import numpy as np
@@ -12,7 +12,6 @@ from google.oauth2 import service_account
 from pdnd_google_utils import Sheet
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import IntegerType
 from pyspark.storagelevel import StorageLevel
 
 # ---------------- CONFIGURAZIONE BASE ----------------
@@ -419,94 +418,6 @@ def build_slack_prefix() -> str:
     return prefix
 
 
-# ---------------- FESTIVITÀ E WORKING DAYS ----------------
-FESTIVITA = [
-    ("2023-01-01", "Capodanno"),
-    ("2023-01-06", "Epifania"),
-    ("2023-04-09", "Pasqua"),
-    ("2023-04-10", "Lunedì dell'Angelo"),
-    ("2023-04-25", "Festa della Liberazione"),
-    ("2023-05-01", "Festa dei Lavoratori"),
-    ("2023-06-02", "Festa della Repubblica"),
-    ("2023-08-15", "Ferragosto"),
-    ("2023-11-01", "Tutti i Santi"),
-    ("2023-12-08", "Immacolata Concezione"),
-    ("2023-12-25", "Natale"),
-    ("2023-12-26", "Santo Stefano"),
-    ("2024-01-01", "Capodanno"),
-    ("2024-01-06", "Epifania"),
-    ("2024-03-31", "Pasqua"),
-    ("2024-04-01", "Lunedì dell'Angelo"),
-    ("2024-04-25", "Festa della Liberazione"),
-    ("2024-05-01", "Festa dei Lavoratori"),
-    ("2024-06-02", "Festa della Repubblica"),
-    ("2024-08-15", "Ferragosto"),
-    ("2024-11-01", "Tutti i Santi"),
-    ("2024-12-25", "Natale"),
-    ("2024-12-26", "Santo Stefano"),
-    ("2025-01-01", "Capodanno"),
-    ("2025-01-06", "Epifania"),
-    ("2025-04-20", "Pasqua"),
-    ("2025-04-21", "Lunedì dell'Angelo"),
-    ("2025-04-25", "Festa della Liberazione"),
-    ("2025-05-01", "Festa dei Lavoratori"),
-    ("2025-06-02", "Festa della Repubblica"),
-    ("2025-08-15", "Ferragosto"),
-    ("2025-11-01", "Ognissanti"),
-    ("2025-12-08", "Immacolata Concezione"),
-    ("2025-12-25", "Natale"),
-    ("2025-12-26", "Santo Stefano"),
-    ("2026-01-01", "Capodanno"),
-    ("2026-01-06", "Epifania"),
-    ("2026-04-05", "Pasqua"),
-    ("2026-04-06", "Lunedì dell'Angelo"),
-    ("2026-04-25", "Festa della Liberazione"),
-    ("2026-05-01", "Festa dei Lavoratori"),
-    ("2026-06-02", "Festa della Repubblica"),
-    ("2026-08-15", "Ferragosto"),
-    ("2026-10-04", "San Francesco d'Assisi"),
-    ("2026-11-01", "Tutti i Santi"),
-    ("2026-12-08", "Immacolata Concezione"),
-    ("2026-12-25", "Natale"),
-    ("2026-12-26", "Santo Stefano"),
-]
-
-holiday_dates = {datetime.strptime(d, "%Y-%m-%d").date() for d, _ in FESTIVITA}
-
-
-def datediff_workdays(start_date, end_date):
-    try:
-        if start_date is None or end_date is None:
-            return None
-
-        if end_date < start_date:
-            return 0
-
-        start_date_next_day = start_date.replace(
-            hour=0, minute=0, second=0, microsecond=0
-        ) + timedelta(days=1)
-
-        total_days = (end_date - start_date_next_day).days
-        if total_days < 0:
-            return 0
-
-        days_list = [
-            start_date_next_day + timedelta(days=i) for i in range(total_days + 1)
-        ]
-
-        working_days = [
-            d for d in days_list if d.weekday() < 5 and d.date() not in holiday_dates
-        ]
-
-        return len(working_days)
-
-    except Exception:
-        return None
-
-
-datediff_workdays_udf = F.udf(datediff_workdays, IntegerType())
-
-
 # ---------------- COLLAPSE ----------------
 def _collassa_in_una_colonna(df_spark, delimiter: str, missing: str = "-"):
     """
@@ -612,11 +523,21 @@ def prepare_output_for_gsheet(df_spark, delimiter: str = COLLAPSE_DELIMITER):
     }
 
 
-# ---------------- QUERY / LOGICA WI7 ----------------
+# ---------------- QUERY WI7 / FLAG GOLD ----------------
 def build_wi7_query(spark: SparkSession):
-    logging.info("Esecuzione query base WI7 consolidatore...")
+    """Estrae il WI7 Consolidatore già calcolato nella GOLD.
 
-    df_start = spark.sql("""
+    Perimetro, cluster e KPI temporali sono delegati alla GOLD: il job
+    non ricalcola gli SLA alla data di esecuzione. Restano le esclusioni
+    operative e il formato storico del report.
+
+    I quattro campi KPI sono esposti nella GOLD con prefisso
+    wi7_consolidatore_. Il rilascio presuppone il recepimento della
+    modifica concordata al filtro statusrequest nella GOLD.
+    """
+    logging.info("Estrazione WI7 consolidatore tramite flag GOLD...")
+
+    df_final = spark.sql("""
         SELECT DISTINCT
             gpa.senderpaid,
             gpa.requestid,
@@ -625,20 +546,19 @@ def build_wi7_query(spark: SparkSession):
             date_format(gpa.requestdate, 'yyyy-MM') AS anno_mese_oggetto,
             gpa.prodotto,
             gpa.geokey,
-            CASE
-                WHEN gpa.affido_consolidatore_data IS NULL THEN gpa.requesttimestamp
-                ELSE gpa.affido_consolidatore_data
-            END AS affido_consolidatore_data,
+            COALESCE(gpa.affido_consolidatore_data, gpa.requesttimestamp) AS affido_consolidatore_data,
             gpa.stampa_imbustamento_con080_data,
             gpa.materialita_pronta_con09a_data,
             gpa.affido_recapitista_con016_data,
-            gpa.accettazione_recapitista_con018_data
+            gpa.accettazione_recapitista_con018_data,
+            gpa.wi7_consolidatore_cluster AS Cluster,
+            gpa.wi7_consolidatore_priority AS Priority,
+            gpa.wi7_consolidatore_differenza_gg_lavorativi AS differenza_gg_lavorativi,
+            gpa.wi7_consolidatore_gg_fuori_sla AS gg_fuori_sla
         FROM send.gold_postalizzazione_analytics AS gpa
-        JOIN send.gold_notification_analytics AS gna
-            ON gpa.iun = gna.iun
-        WHERE gpa.accettazione_recapitista_con018_data IS NULL
+        WHERE gpa.flag_wi7_consolidatore = 1
           -- Esclusione puntuale dei 10 requestid
-          -- su richiesta del team operativo
+          -- su richiesta del team operativo (17/12/2026).
           AND gpa.requestid NOT IN (
                 'PREPARE_ANALOG_DOMICILE.IUN_REQE-WUJD-PKYX-202412-X-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
                 'PREPARE_ANALOG_DOMICILE.IUN_KJPM-TNQP-HALN-202412-V-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
@@ -651,181 +571,13 @@ def build_wi7_query(spark: SparkSession):
                 'PREPARE_ANALOG_DOMICILE.IUN_MJKJ-UPEW-DZRZ-202412-A-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
                 'PREPARE_ANALOG_DOMICILE.IUN_JHWK-WMPR-ENTK-202412-P-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0'
             )
-          AND gpa.scarto_consolidatore_stato IS NULL
-          AND gpa.pcretry_rank = 1
-          AND gpa.tentativo_recapito_stato IS NULL
-          AND gpa.messaingiacenza_recapito_stato IS NULL
-          AND gpa.certificazione_recapito_stato IS NULL
-          AND gpa.fine_recapito_stato IS NULL
-          AND gpa.demat_23l_ar_stato IS NULL
-          AND gpa.demat_plico_stato IS NULL
-          AND gpa.iun NOT IN (
-                SELECT iun
-                FROM send.silver_incident_iun
-          )
-          AND gna.actual_status <> 'CANCELLED'
-          AND gpa.statusrequest NOT IN (
-                'PN999',
-                'PN998',
-                'error',
-                'internalError',
-                'syntaxError',
-                'transformationError',
-                'semanticError',
-                'authenticationError',
-                'duplicatedRequest',
-                'booked'
-          )
         """)
 
-    df_clustered = (
-        df_start.withColumn(
-            "Cluster",
-            F.when(
-                F.col("stampa_imbustamento_con080_data").isNull()
-                & (
-                    datediff_workdays_udf(
-                        F.col("affido_consolidatore_data"),
-                        F.current_timestamp(),
-                    )
-                    >= 2
-                ),
-                "Stampa Imbustamento",
-            )
-            .when(
-                F.col("materialita_pronta_con09a_data").isNull()
-                & (
-                    datediff_workdays_udf(
-                        F.col("stampa_imbustamento_con080_data"),
-                        F.current_timestamp(),
-                    )
-                    >= 2
-                ),
-                "Materialita Pronta",
-            )
-            .when(
-                F.col("affido_recapitista_con016_data").isNull()
-                & (
-                    datediff_workdays_udf(
-                        F.col("stampa_imbustamento_con080_data"),
-                        F.current_timestamp(),
-                    )
-                    >= 2
-                ),
-                "Pick Up",
-            )
-            .when(
-                F.col("accettazione_recapitista_con018_data").isNull()
-                & (
-                    datediff_workdays_udf(
-                        F.col("affido_recapitista_con016_data"),
-                        F.current_timestamp(),
-                    )
-                    >= 1
-                ),
-                "Accettazione Recapitista",
-            ),
-        )
-        .filter(F.col("Cluster").isNotNull())
-        .withColumn(
-            "Priority",
-            F.when(F.col("Cluster") == "Stampa Imbustamento", 4)
-            .when(F.col("Cluster") == "Materialita Pronta", 3)
-            .when(F.col("Cluster") == "Pick Up", 2)
-            .when(F.col("Cluster") == "Accettazione Recapitista", 1),
-        )
+    return df_final.orderBy(
+        F.col("Priority").desc(),
+        F.col("gg_fuori_sla").desc(),
+        F.col("requesttimestamp").asc(),
     )
-
-    df_computed = (
-        df_clustered.withColumn(
-            "differenza_gg_lavorativi",
-            F.when(
-                F.col("Cluster") == "Stampa Imbustamento",
-                datediff_workdays_udf(
-                    F.col("affido_consolidatore_data"), F.current_timestamp()
-                ),
-            )
-            .when(
-                F.col("Cluster") == "Materialita Pronta",
-                datediff_workdays_udf(
-                    F.col("stampa_imbustamento_con080_data"), F.current_timestamp()
-                ),
-            )
-            .when(
-                F.col("Cluster") == "Pick Up",
-                datediff_workdays_udf(
-                    F.col("stampa_imbustamento_con080_data"), F.current_timestamp()
-                ),
-            )
-            .when(
-                F.col("Cluster") == "Accettazione Recapitista",
-                datediff_workdays_udf(
-                    F.col("affido_recapitista_con016_data"), F.current_timestamp()
-                ),
-            ),
-        )
-        .withColumn(
-            "gg_fuori_sla",
-            F.when(
-                F.col("Cluster") == "Stampa Imbustamento",
-                datediff_workdays_udf(
-                    F.col("affido_consolidatore_data"), F.current_timestamp()
-                )
-                - 2,
-            )
-            .when(
-                F.col("Cluster") == "Materialita Pronta",
-                datediff_workdays_udf(
-                    F.col("stampa_imbustamento_con080_data"), F.current_timestamp()
-                )
-                - 2,
-            )
-            .when(
-                F.col("Cluster") == "Pick Up",
-                datediff_workdays_udf(
-                    F.col("stampa_imbustamento_con080_data"), F.current_timestamp()
-                )
-                - 2,
-            )
-            .when(
-                F.col("Cluster") == "Accettazione Recapitista",
-                datediff_workdays_udf(
-                    F.col("affido_recapitista_con016_data"), F.current_timestamp()
-                )
-                - 1,
-            ),
-        )
-        .filter(F.col("gg_fuori_sla") > 0)
-    )
-
-    df_final = (
-        df_computed.select(
-            "senderpaid",
-            "requestid",
-            "requesttimestamp",
-            "data_oggetto",
-            "anno_mese_oggetto",
-            "prodotto",
-            "geokey",
-            "affido_consolidatore_data",
-            "stampa_imbustamento_con080_data",
-            "materialita_pronta_con09a_data",
-            "affido_recapitista_con016_data",
-            "accettazione_recapitista_con018_data",
-            "Cluster",
-            "Priority",
-            "differenza_gg_lavorativi",
-            "gg_fuori_sla",
-        )
-        .dropDuplicates()
-        .orderBy(
-            F.col("Priority").desc(),
-            F.col("gg_fuori_sla").desc(),
-            F.col("requesttimestamp").asc(),
-        )
-    )
-
-    return df_final
 
 
 # ---------------- MAIN ----------------
