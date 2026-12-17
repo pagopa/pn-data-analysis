@@ -637,6 +637,20 @@ def build_wi7_query(spark: SparkSession):
         JOIN send.gold_notification_analytics AS gna
             ON gpa.iun = gna.iun
         WHERE gpa.accettazione_recapitista_con018_data IS NULL
+          -- Esclusione puntuale dei 10 requestid
+          -- su richiesta del team operativo
+          AND gpa.requestid NOT IN (
+                'PREPARE_ANALOG_DOMICILE.IUN_REQE-WUJD-PKYX-202412-X-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_KJPM-TNQP-HALN-202412-V-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_GWYV-LHEL-KNUG-202412-L-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_WAUW-NUYP-GXNL-202412-W-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_HAVW-EQAM-AWGH-202412-E-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_UKQX-MHYH-RMUP-202412-N-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_GREA-TKWP-WRKV-202412-U-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_KGWZ-EHGA-YQTP-202412-M-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_MJKJ-UPEW-DZRZ-202412-A-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0',
+                'PREPARE_ANALOG_DOMICILE.IUN_JHWK-WMPR-ENTK-202412-P-1.RECINDEX_0.ATTEMPT_0.PCRETRY_0'
+            )
           AND gpa.scarto_consolidatore_stato IS NULL
           AND gpa.pcretry_rank = 1
           AND gpa.tentativo_recapito_stato IS NULL
