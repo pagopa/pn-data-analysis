@@ -2,7 +2,6 @@ import io
 import json
 import logging
 import os
-import socket
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -53,31 +52,40 @@ CSV_SEPARATOR = ";"
 CSV_MIME_TYPE = "text/csv"
 CSV_FILE_BASENAME = "Oggetti_con_rendicontazione_corretta"
 
+# Quattro export indipendenti: True/1 = attivo, False/0 = disattivato.
+# COMPLETO = tutto lo stock corrente del GSheet, senza filtro sulla prima data.
+# DELTA = requestid correnti assenti nello stock precedente, anche a parita' di giorno.
+# AR_PRE_TRACKER = prodotto AR e flag_tracker_attivo = 0.
+# Tutti a False: nessun CSV, ma storico e GSheet vengono aggiornati normalmente.
+EXPORT_CSV_COMPLETO = True
+EXPORT_CSV_DELTA = True
+EXPORT_CSV_AR_PRE_TRACKER_COMPLETO = True
+EXPORT_CSV_AR_PRE_TRACKER_DELTA = True
 
-def format_csv_business_timestamp_utc(values: pd.Series) -> pd.Series:
-    """Ripristina il formato ISO-8601 UTC atteso dal job downstream di redrive.
-
-    Il campo `fine_recapito_data_silver` del dettaglio e' un timestamp locale
-    Europe/Rome, ottenuto dalla SILVER UTC durante i controlli. Questa funzione
-    lo converte INDIETRO a UTC soltanto nell'output CSV, preservando il dettaglio.
-
-    Nei rari minuti ambigui del cambio da ora legale a solare il solo timestamp
-    locale non permette di ricostruire univocamente l'istante: in quel caso
-    falliamo esplicitamente, anziche' inviare un valore UTC potenzialmente errato.
-    """
-    # Timestamp per elemento: compatibile anche con Pandas che non supporta format="mixed".
-    parsed = values.apply(lambda x: pd.Timestamp(x) if pd.notna(x) else pd.NaT)
-    italian = parsed.dt.tz_localize(
-        "Europe/Rome", ambiguous="raise", nonexistent="raise"
-    )
-    utc = italian.dt.tz_convert("UTC")
-
-    # La precedente SSDA-510 esportava la data business in ISO UTC con Z.
-    # Non aggiungiamo una frazione di secondo se e' pari a zero.
-    output = utc.dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    output = output.str.replace(r"\.0+Z$", "Z", regex=True)
-    output = output.str.replace(r"(\.\d*?[1-9])0+Z$", r"\1Z", regex=True)
-    return output.where(parsed.notna(), "")
+CSV_BASE_COLUMNS = (
+    "requestid",
+    "fine_recapito_stato_silver",
+    "fine_recapito_data_silver",
+)
+CSV_AR_COLUMNS = CSV_BASE_COLUMNS + (
+    "tentativo_recapito_stato_silver",
+    "tentativo_recapito_data_silver",
+    "certificazione_recapito_stato_silver",
+    "certificazione_recapito_data_silver",
+)
+# Chiave export, etichetta per i log, campo del Log di controllo.
+CSV_EXPORT_SPECS = {
+    "completo": ("GO completo", "righe_csv_go_completo"),
+    "delta": ("GO delta", "righe_csv_go"),
+    "dettaglio_AR_pre_tracker_completo": (
+        "AR pre-tracker completo",
+        "righe_csv_ar_pre_tracker_completo",
+    ),
+    "dettaglio_AR_pre_tracker_delta": (
+        "AR pre-tracker delta",
+        "righe_csv_ar_pre_tracker",
+    ),
+}
 
 
 # ---------------- FUNZIONI TEMPO ----------------
@@ -129,9 +137,7 @@ def upload_csv_to_drive(
     separator: str = ";",
 ) -> dict:
 
-    logging.info(
-        "Preparazione CSV GO (stock completo): %s - righe: %d", filename, len(df)
-    )
+    logging.info("Preparazione CSV: %s - righe: %d", filename, len(df))
     csv_buffer = io.StringIO()
 
     df.to_csv(
@@ -225,9 +231,12 @@ def read_previous_tab(sheet: Sheet, tab_name: str) -> pd.DataFrame:
     logging.info(f"Lettura tab precedente '{tab_name}'...")
     try:
         df_old = sheet.download(tab_name)
-        if df_old is None or df_old.empty:
-            logging.info(f"Tab precedente '{tab_name}' vuoto o non valorizzato.")
+        if df_old is None:
+            logging.info(f"Tab precedente '{tab_name}' non valorizzato.")
             return pd.DataFrame()
+        if df_old.empty:
+            logging.info(f"Tab precedente '{tab_name}' vuoto.")
+            return df_old.copy()
         df_old = to_pandas_for_sheets(df_pd=df_old)
         logging.info(f"Righe precedenti lette da '{tab_name}': {df_old.shape[0]}")
         return df_old
@@ -236,26 +245,6 @@ def read_previous_tab(sheet: Sheet, tab_name: str) -> pd.DataFrame:
             "Errore lettura tab '%s': %s. Non sovrascrivo lo storico.", tab_name, e
         )
         raise
-
-
-def build_previous_requestids_df(spark: SparkSession, df_old: pd.DataFrame):
-    if df_old.empty or "requestid" not in df_old.columns:
-        return spark.createDataFrame([], "requestid string")
-
-    requestids = (
-        df_old["requestid"]
-        .astype(str)
-        .str.strip()
-        .replace("-", np.nan)
-        .dropna()
-        .drop_duplicates()
-        .tolist()
-    )
-
-    if not requestids:
-        return spark.createDataFrame([], "requestid string")
-
-    return spark.createDataFrame([(x,) for x in requestids], ["requestid"])
 
 
 def build_meta_df(
@@ -271,6 +260,10 @@ def build_meta_df(
     secondo_attempt_corrente=0,
     tracker_attivo_corrente=0,
     usciti_da_stock=0,
+    righe_csv_go="NON CARICATO",
+    righe_csv_ar_pre_tracker="NON CARICATO",
+    righe_csv_go_completo="NON CARICATO",
+    righe_csv_ar_pre_tracker_completo="NON CARICATO",
 ) -> pd.DataFrame:
     if oggetti_nuovi_rispetto_precedente is None:
         oggetti_nuovi_rispetto_precedente = righe_settimana_corrente
@@ -290,6 +283,12 @@ def build_meta_df(
                 "Secondo attempt - run corrente": [secondo_attempt_corrente],
                 "Tracker attivo - run corrente": [tracker_attivo_corrente],
                 "Oggetti usciti dallo stock": [usciti_da_stock],
+                "Righe CSV GO caricato (delta)": [righe_csv_go],
+                "Righe CSV AR pre-tracker caricato (delta)": [righe_csv_ar_pre_tracker],
+                "Righe CSV GO caricato (completo)": [righe_csv_go_completo],
+                "Righe CSV AR pre-tracker caricato (completo)": [
+                    righe_csv_ar_pre_tracker_completo
+                ],
             }
         )
     )
@@ -311,6 +310,10 @@ def write_meta_tab(
     secondo_attempt_corrente=0,
     tracker_attivo_corrente=0,
     usciti_da_stock=0,
+    righe_csv_go="NON CARICATO",
+    righe_csv_ar_pre_tracker="NON CARICATO",
+    righe_csv_go_completo="NON CARICATO",
+    righe_csv_ar_pre_tracker_completo="NON CARICATO",
 ):
     df_meta = build_meta_df(
         max_date_str=max_date_str,
@@ -325,6 +328,10 @@ def write_meta_tab(
         secondo_attempt_corrente=secondo_attempt_corrente,
         tracker_attivo_corrente=tracker_attivo_corrente,
         usciti_da_stock=usciti_da_stock,
+        righe_csv_go=righe_csv_go,
+        righe_csv_ar_pre_tracker=righe_csv_ar_pre_tracker,
+        righe_csv_go_completo=righe_csv_go_completo,
+        righe_csv_ar_pre_tracker_completo=righe_csv_ar_pre_tracker_completo,
     )
     export_to_sheets(df_meta, creds, sheet_id, tab_meta)
 
@@ -415,19 +422,6 @@ def get_slack_webhook_by_name(
     return webhook_url
 
 
-def get_slack_webhooks_by_names(
-    webhooks: dict[str, str], webhook_names: list[str]
-) -> list[str]:
-    urls = []
-
-    for webhook_name in webhook_names:
-        webhook_url = get_slack_webhook_by_name(webhooks, webhook_name)
-        if webhook_url:
-            urls.append(webhook_url)
-
-    return urls
-
-
 def send_slack(webhook_url: str | None, message: str) -> None:
     if not webhook_url:
         logging.warning("Webhook Slack non valorizzato: nessuna notifica inviata.")
@@ -452,8 +446,9 @@ def build_slack_prefix() -> str:
 
 
 # ---------------- QUERY ----------------
-def build_query_sql() -> str:
-    query = """
+def build_gold_base_sql() -> str:
+    """Perimetro GOLD: filtri operativi e assenza feedback analogico."""
+    return """
         WITH gold_base_raw AS (
             SELECT
                 s.senderpaid,
@@ -528,26 +523,24 @@ def build_query_sql() -> str:
             AND s.attempt_rank = 1
             AND s.pcretry_rank = 1
             AND s.tms_cancelled IS NULL
-            AND COALESCE(s.certificazione_recapito_stato, '') NOT IN (
+            -- Anticipiamo i vincoli del cluster corretto: solo attempt 0/1,
+            -- nessun flag WI7 e certificazione presente e non anomala (NOT IN esclude NULL).
+            AND CAST(s.attempt_number AS INT) IN (0, 1)
+            AND s.flag_wi7_report_postalizzazioni_incomplete = 0
+            AND s.flag_wi7_consolidatore = 0
+            AND s.certificazione_recapito_stato NOT IN (
                         'RECRS006','RECRS013','RECRN006','RECRN013','RECAG004','RECAG013'
                     )
-            AND s.fine_recapito_data_rendicontazione IS NOT NULL
-            AND CAST(s.fine_recapito_data_rendicontazione AS DATE) < DATE_SUB(CURRENT_DATE(), 2)
+            -- Presenza e anzianita' del fine recapito verificate sulla SILVER dopo il ranking.
             -- RS e RIS temporaneamente esclusi dal perimetro corrente.
             -- Per riattivarli estendere il perimetro e decommentare gli status dedicati sotto.
             AND s.prodotto IN ('AR', 'RIR', '890')
         ),
-        perimetro_iun_raw AS (
-            SELECT DISTINCT
-                iun
-            FROM gold_base_raw
-        ),
+        -- L'anti-join applica gia' il filtro di esistenza: nessun perimetro IUN preventivo.
         returned_to_sender_iun AS (
             SELECT
                 n.iun
-            FROM  perimetro_iun_raw p
-            INNER JOIN send.gold_notification_analytics n
-                ON n.iun = p.iun
+            FROM send.gold_notification_analytics n
             WHERE n.tms_returned_to_sender IS NOT NULL
         ),
         gold_base AS (
@@ -557,16 +550,12 @@ def build_query_sql() -> str:
             LEFT ANTI JOIN returned_to_sender_iun rts
                 ON gb.iun = rts.iun
         ),
-        perimetro_iun_base AS (
-            SELECT DISTINCT iun FROM gold_base
-        ),
         send_analog_feedback AS (
             SELECT
                 tl.iun,
                 CAST(REGEXP_EXTRACT(tl.timelineelementid, 'RECINDEX_([0-9]+)', 1) AS INT) AS recindex_number,
                 CAST(REGEXP_EXTRACT(tl.timelineelementid, 'ATTEMPT_([0-9]+)', 1) AS INT) AS attempt_number
             FROM send.silver_timeline tl
-            INNER JOIN perimetro_iun_base p ON tl.iun = p.iun
             WHERE tl.category = 'SEND_ANALOG_FEEDBACK'
         ),
         -- Il vincolo sull'assenza di feedback e' del report operativo, non dei
@@ -578,33 +567,49 @@ def build_query_sql() -> str:
                 ON gb.iun = saf.iun
                 AND CAST(gb.recindex_number AS INT) = saf.recindex_number
                 AND CAST(gb.attempt_number AS INT) = saf.attempt_number
-            WHERE CAST(gb.attempt_number AS INT) IN (0, 1)
-        ),
-        perimetro_requestid AS (
-            SELECT DISTINCT requestid, iun, CAST(attempt_number AS INT) AS attempt_number
-            FROM gold_base_senza_feedback
-        ),
-        perimetro_iun AS (
-            SELECT DISTINCT iun FROM perimetro_requestid
-        ),
+        )
+        SELECT * FROM gold_base_senza_feedback
+    """
 
+
+def build_silver_events_sql() -> str:
+    """Eventi SILVER dei soli requestid candidati; riusati per ranking e allegati."""
+    return """
         -- SILVER: statusdatetime/clientrequesttimestamp sono stringhe UTC con Z.
-        -- La conversione a Europe/Rome avviene UNA SOLA VOLTA in temp_silver_postalizzazione.
-        silver_eventi_postalizzazione AS (
-            SELECT
-                REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') AS requestid,
-                e.paperprogrstatus.statuscode AS statuscode,
-                e.paperprogrstatus.deliveryfailurecause AS deliveryfailurecause_raw,
-                e.paperprogrstatus.statusdatetime AS statusdatetime_raw,
-                e.paperprogrstatus.clientrequesttimestamp AS clientrequesttimestamp_raw,
-                e.paperprogrstatus.attachments AS attachments
-            FROM send.silver_postalizzazione p
-            INNER JOIN perimetro_requestid pr
-                ON REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') = pr.requestid
-            LATERAL VIEW explode(p.eventslist) ev AS e
-        ),
+        -- RAW immutato per gli output; il timestamp UTC serve solo al ranking e ai controlli.
+        -- TIMESTAMP_NTZ conserva il riferimento UTC dei dati sorgente
+        -- senza applicare conversioni legate al fuso della sessione Spark.
+        SELECT
+            REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') AS requestid,
+            e.paperprogrstatus.statuscode AS statuscode,
+            e.paperprogrstatus.deliveryfailurecause AS deliveryfailurecause_raw,
+            e.paperprogrstatus.statusdatetime AS statusdatetime_raw,
+            e.paperprogrstatus.clientrequesttimestamp AS clientrequesttimestamp_raw,
+            CAST(REPLACE(REGEXP_REPLACE(
+                CASE WHEN LENGTH(e.paperprogrstatus.clientrequesttimestamp) = 17
+                     THEN CONCAT(SUBSTR(e.paperprogrstatus.clientrequesttimestamp, 1, 16), ':00Z')
+                     ELSE e.paperprogrstatus.clientrequesttimestamp END, 'Z$', ''), 'T', ' ') AS TIMESTAMP_NTZ) AS clientrequesttimestamp_utc,
+            -- Conserviamo solo i tipi di allegato utili, senza moltiplicare gli eventi.
+            -- NULL, array vuoti e duplicati mantengono la semantica di EXPLODE + WHERE.
+            TRANSFORM(
+                FILTER(
+                    e.paperprogrstatus.attachments,
+                    a -> a.documenttype IN ('23L', 'AR')
+                ),
+                a -> a.documenttype
+            ) AS attachment_documenttypes
+        FROM send.silver_postalizzazione p
+        -- Filtro di esistenza: nessun DISTINCT o campo della relazione destra.
+        LEFT SEMI JOIN ssda1198_gold_base_senza_feedback pr
+            ON REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') = pr.requestid
+        LATERAL VIEW explode(p.eventslist) ev AS e
+    """
 
-        temp_demat AS (
+
+def build_query_sql() -> str:
+    """Controlli finali sulle due viste temporanee persistite da run_query()."""
+    return """
+        WITH temp_demat AS (
             SELECT
                 requestid,
                 documenttype,
@@ -612,14 +617,15 @@ def build_query_sql() -> str:
             FROM (
                 SELECT
                     se.requestid,
-                    a.documenttype AS documenttype,
+                    documenttype,
                     ROW_NUMBER() OVER (
                         PARTITION BY se.requestid
-                        ORDER BY se.clientrequesttimestamp_raw DESC
+                        ORDER BY se.clientrequesttimestamp_utc DESC NULLS LAST,
+                                 se.clientrequesttimestamp_raw DESC NULLS LAST
                     ) AS rn_demat
-                FROM silver_eventi_postalizzazione se
-                LATERAL VIEW explode(se.attachments) av AS a
-                WHERE a.documenttype IN ('23L', 'AR')
+                FROM ssda1198_silver_eventi_postalizzazione se
+                -- Il filtro sui documenttype e' gia' applicato nella cache SILVER.
+                LATERAL VIEW explode(se.attachment_documenttypes) av AS documenttype
             ) x
         ),
 
@@ -630,34 +636,23 @@ def build_query_sql() -> str:
                 CASE WHEN deliveryfailurecause_raw IN
                     ('M01','M02','M03','M04','M05','M06','M07','M08','M09')
                     THEN deliveryfailurecause_raw ELSE NULL END AS deliveryfailurecause,
-                -- SILVER: stringa ISO-8601 UTC (Z) -> timestamp con orario italiano.
-                -- Si rimuove Z PRIMA del CAST per evitare la doppia conversione.
-                FROM_UTC_TIMESTAMP(
+                -- Conserviamo le stringhe RAW per GSheet/CSV senza riformattarle.
+                -- I timestamp tecnici UTC servono al ranking e alle uguaglianze SILVER.
+                statusdatetime_raw,
+                clientrequesttimestamp_raw,
+                -- La data business del tentativo non è utilizzata nei controlli temporali.
+                CASE WHEN tipo <> 'TENTATIVO_RECAPITO' THEN
                     CAST(REPLACE(REGEXP_REPLACE(
-                        CASE
-                            WHEN LENGTH(statusdatetime_raw) = 17 THEN CONCAT(
-                                SUBSTR(statusdatetime_raw, 1, 16), ':00Z'
-                            )
-                            ELSE statusdatetime_raw
-                        END, 'Z$', ''), 'T', ' ') AS TIMESTAMP),
-                    'Europe/Rome'
-                ) AS statusdatetime,
-                -- SILVER: stringa ISO-8601 UTC (Z) -> timestamp con orario italiano.
-                -- Si rimuove Z PRIMA del CAST per evitare la doppia conversione.
-                FROM_UTC_TIMESTAMP(
-                    CAST(REPLACE(REGEXP_REPLACE(
-                        CASE
-                            WHEN LENGTH(clientrequesttimestamp_raw) = 17 THEN CONCAT(
-                                SUBSTR(clientrequesttimestamp_raw, 1, 16), ':00.000Z'
-                            )
-                            ELSE clientrequesttimestamp_raw
-                        END, 'Z$', ''), 'T', ' ') AS TIMESTAMP),
-                    'Europe/Rome'
-                ) AS clientrequesttimestamp,
+                        CASE WHEN LENGTH(statusdatetime_raw) = 17
+                             THEN CONCAT(SUBSTR(statusdatetime_raw, 1, 16), ':00Z')
+                             ELSE statusdatetime_raw END, 'Z$', ''), 'T', ' ') AS TIMESTAMP_NTZ)
+                END AS statusdatetime_utc,
+                clientrequesttimestamp_utc,
                 tipo,
                 ROW_NUMBER() OVER (
                     PARTITION BY requestid, tipo
-                    ORDER BY clientrequesttimestamp_raw DESC
+                    ORDER BY clientrequesttimestamp_utc DESC NULLS LAST,
+                        clientrequesttimestamp_raw DESC NULLS LAST
                 ) AS rn
             FROM (
                 SELECT
@@ -666,6 +661,7 @@ def build_query_sql() -> str:
                     se.deliveryfailurecause_raw,
                     se.statusdatetime_raw,
                     se.clientrequesttimestamp_raw,
+                    se.clientrequesttimestamp_utc,
                     CASE
                         WHEN se.statuscode IN (
                             -- RS temporaneamente escluso:
@@ -690,9 +686,17 @@ def build_query_sql() -> str:
                             -- RIS temporaneamente escluso: 'RECRSI004B',
                             'RECRI003B','RECRI004B'
                         ) THEN 'DEMAT_RECAPITO'
+                        WHEN se.statuscode IN (
+                            -- RS temporaneamente escluso:
+                            -- 'RECRS010','RECRS001C','RECRS002A','RECRS002D',
+                            'RECRN010','RECRN001A','RECRN002A','RECRN002D',
+                            'RECAG010','RECAG001A','RECAG002A','RECAG003A','RECAG003D',
+                            -- RIS temporaneamente escluso: 'RECRSI001',
+                            'RECRI001')
+                            THEN 'TENTATIVO_RECAPITO'
                         ELSE NULL
                     END AS tipo
-                FROM silver_eventi_postalizzazione se
+                FROM ssda1198_silver_eventi_postalizzazione se
                 -- I codici di stato sono definiti una sola volta nel CASE sopra.
                 -- Le famiglie RS/RIS rimangono commentate fino alla riattivazione.
 
@@ -705,18 +709,32 @@ def build_query_sql() -> str:
                 requestid,
                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statuscode END) AS fine_recapito_stato,
                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN deliveryfailurecause END) AS fine_recapito_deliveryfailurecause,
-                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime END) AS fine_recapito_data,
-                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp END) AS fine_recapito_rendicontazione,
+                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime_raw END) AS fine_recapito_data,
+                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp_raw END) AS fine_recapito_rendicontazione,
                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statuscode END) AS certificazione_recapito_stato,
-                MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime END) AS certificazione_recapito_data,
-                MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN clientrequesttimestamp END) AS certificazione_recapito_rendicontazione,
+                MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime_raw END) AS certificazione_recapito_data,
+                MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN clientrequesttimestamp_raw END) AS certificazione_recapito_rendicontazione,
                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statuscode END) AS demat_recapito_stato,
                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN deliveryfailurecause END) AS demat_recapito_deliveryfailurecause,
-                MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime END) AS demat_recapito_data,
-                MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN clientrequesttimestamp END) AS demat_recapito_rendicontazione
+                MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime_raw END) AS demat_recapito_data,
+                MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN clientrequesttimestamp_raw END) AS demat_recapito_rendicontazione,
+                MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN statuscode END) AS tentativo_recapito_stato,
+                MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN statusdatetime_raw END) AS tentativo_recapito_data,
+                MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN clientrequesttimestamp_raw END) AS tentativo_recapito_rendicontazione,
+                -- Campi tecnici: stesso evento rn = 1, mai esposti nel report.
+                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime_utc END) AS fine_recapito_data_utc,
+                MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime_utc END) AS certificazione_recapito_data_utc,
+                MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime_utc END) AS demat_recapito_data_utc,
+                MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp_utc END) AS fine_recapito_rendicontazione_utc
             FROM temp_silver_postalizzazione
             WHERE rn = 1
             GROUP BY requestid
+            -- D-2 sulla data di rendicontazione dell'ULTIMO fine recapito SILVER.
+            -- Dopo rn = 1: non recuperare eventi precedenti se l'ultimo e' recente.
+            -- HAVING esclude anche i requestid senza fine recapito rendicontato.
+            HAVING CAST(convert_timezone('UTC', 'Europe/Rome', MAX(CASE WHEN tipo = 'FINE_RECAPITO'
+                                 THEN clientrequesttimestamp_utc END)) AS DATE)
+                   < DATE_SUB(CAST(convert_timezone(current_timezone(), 'Europe/Rome', localtimestamp()) AS DATE), 2)
         ),
 
         temp_silver_notification AS (
@@ -724,30 +742,39 @@ def build_query_sql() -> str:
                 sn.iun,
                 sn.senderdenomination
             FROM send.silver_notification sn
-            INNER JOIN perimetro_iun p
+            LEFT SEMI JOIN ssda1198_gold_base_senza_feedback p
                 ON sn.iun = p.iun
         ),
 
         payment_timeline AS (
-            -- Recupera l'evidenza di pagamento dalla timeline SILVER per gli IUN del perimetro.
+            -- Ultimo PAYMENT per IUN: conserviamo il valore RAW dell'evento selezionato.
+            -- La versione italiana serve solo al confronto con il pagamento GOLD.
             SELECT
-                tl.iun,
-                -- SILVER PAYMENT: eventTimestamp e' UTC (Z); per il confronto
-                -- con GOLD si converte una sola volta in orario Europe/Rome.
-                -- MAX mantiene la selezione dell'ultimo PAYMENT per IUN.
-                MAX(
-                    FROM_UTC_TIMESTAMP(
+                iun,
+                payment_raw AS tms_payment_silver,
+                convert_timezone('UTC', 'Europe/Rome', payment_utc) AS tms_payment_silver_ita
+            FROM (
+                SELECT
+                    iun, payment_raw, payment_utc,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY iun
+                        ORDER BY payment_utc DESC NULLS LAST, payment_raw DESC NULLS LAST
+                    ) AS rn_payment
+                FROM (
+                    SELECT
+                        tl.iun,
+                        get_json_object(tl.details, '$.eventTimestamp') AS payment_raw,
                         CAST(REPLACE(REGEXP_REPLACE(
-                            get_json_object(tl.details, '$.eventTimestamp'),
-                            'Z$', ''), 'T', ' ') AS TIMESTAMP),
-                        'Europe/Rome'
-                    )
-                ) AS tms_payment_silver
-            FROM send.silver_timeline tl
-            INNER JOIN perimetro_iun p
-                ON tl.iun = p.iun
-            WHERE tl.category = 'PAYMENT'
-            GROUP BY tl.iun
+                            CASE WHEN LENGTH(get_json_object(tl.details, '$.eventTimestamp')) = 17
+                                 THEN CONCAT(SUBSTR(get_json_object(tl.details, '$.eventTimestamp'), 1, 16), ':00Z')
+                                 ELSE get_json_object(tl.details, '$.eventTimestamp') END, 'Z$', ''), 'T', ' ') AS TIMESTAMP_NTZ) AS payment_utc
+                    FROM send.silver_timeline tl
+                    LEFT SEMI JOIN ssda1198_gold_base_senza_feedback p
+                        ON tl.iun = p.iun
+                    WHERE tl.category = 'PAYMENT'
+                ) pay
+            ) ranked_pay
+            WHERE rn_payment = 1
         ),
 
         temp_gold_notification_analytics AS (
@@ -758,7 +785,7 @@ def build_query_sql() -> str:
                 n.tms_date_payment AS tms_payment_gold,
                 n.type_notif
             FROM send.gold_notification_analytics n
-            INNER JOIN perimetro_iun p
+            LEFT SEMI JOIN ssda1198_gold_base_senza_feedback p
                 ON n.iun = p.iun
         ),
 
@@ -823,9 +850,9 @@ def build_query_sql() -> str:
                 n.tms_payment_gold,
                 pt.tms_payment_silver,
                 CASE
-                    WHEN n.tms_payment_gold IS NULL THEN pt.tms_payment_silver
-                    WHEN pt.tms_payment_silver IS NULL THEN n.tms_payment_gold
-                    ELSE LEAST(n.tms_payment_gold, pt.tms_payment_silver)
+                    WHEN n.tms_payment_gold IS NULL THEN pt.tms_payment_silver_ita
+                    WHEN pt.tms_payment_silver_ita IS NULL THEN CAST(n.tms_payment_gold AS TIMESTAMP_NTZ)
+                    ELSE LEAST(CAST(n.tms_payment_gold AS TIMESTAMP_NTZ), pt.tms_payment_silver_ita)
                 END AS tms_date_payment,
                 s.flag_wi7_consolidatore,
                 s.flag_wi7_report_postalizzazioni_incomplete,
@@ -841,6 +868,11 @@ def build_query_sql() -> str:
                     -- 890: non risulta una data di attivazione.
                     ELSE 0
                 END AS flag_tracker_attivo,
+                t.tentativo_recapito_stato AS tentativo_recapito_stato_silver,
+                t.tentativo_recapito_data AS tentativo_recapito_data_silver,
+                t.tentativo_recapito_rendicontazione AS tentativo_recapito_rendicontazione_silver,
+                -- Solo per il controllo misto GOLD/SILVER post-tracker.
+                convert_timezone('UTC', 'Europe/Rome', t.fine_recapito_rendicontazione_utc) AS fine_recapito_rendicontazione_silver_ita,
                 t.certificazione_recapito_stato AS certificazione_recapito_stato_silver,
                 t.certificazione_recapito_data AS certificazione_recapito_data_silver,
                 t.certificazione_recapito_rendicontazione AS certificazione_recapito_rendicontazione_silver,
@@ -854,10 +886,6 @@ def build_query_sql() -> str:
                 t.demat_recapito_rendicontazione AS demat_rendicontazione_silver,
                 d.documenttype,
                 CASE WHEN n.type_notif = 'MULTI' THEN 1 ELSE 0 END AS flag_multi_destinatario,
-                CASE
-                    WHEN s.attempt_rank = 1 AND s.pcretry_rank = 1 THEN 1
-                    ELSE 0
-                END AS flag_ultima_postalizzazione,
                 s.flag_prodotto_estero,
                 CASE
                     WHEN s.certificazione_recapito_dettagli IN ('M02') THEN 1
@@ -904,8 +932,8 @@ def build_query_sql() -> str:
                         ELSE 1
                     END AS controllo_inesito_casi_giacenza,
                 CASE
-                        -- Casi con solo stato finale: non si richiede una tripletta A/B/C.
-                        WHEN s.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
+                        -- Casi con solo stato finale SILVER: non si richiede una tripletta A/B/C.
+                        WHEN t.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
                         WHEN s.certificazione_recapito_stato = 'RECRN001A'
                                 AND (s.demat_23l_ar_stato = 'RECRN001B' OR s.demat_plico_stato = 'RECRN001B' OR s.demat_arcad_stato = 'RECRN001B')
                                 AND t.fine_recapito_stato = 'RECRN001C' THEN 0
@@ -989,11 +1017,11 @@ def build_query_sql() -> str:
                     END AS controllo_tripletta,
                 CASE
                     -- Casi business in cui è prevista la sola data di fine recapito.
-                    WHEN s.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
-                    WHEN t.demat_recapito_data IS NULL
-                         AND CAST(t.certificazione_recapito_data AS TIMESTAMP) = CAST(t.fine_recapito_data AS TIMESTAMP) THEN 0
-                    WHEN CAST(t.certificazione_recapito_data AS TIMESTAMP) = CAST(t.demat_recapito_data AS TIMESTAMP)
-                         AND CAST(t.demat_recapito_data AS TIMESTAMP) = CAST(t.fine_recapito_data AS TIMESTAMP) THEN 0
+                    WHEN t.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
+                    WHEN t.demat_recapito_data_utc IS NULL
+                         AND t.certificazione_recapito_data_utc = t.fine_recapito_data_utc THEN 0
+                    WHEN t.certificazione_recapito_data_utc = t.demat_recapito_data_utc
+                         AND t.demat_recapito_data_utc = t.fine_recapito_data_utc THEN 0
                     ELSE 1
                 END AS controllo_date_business,
                 CASE
@@ -1032,7 +1060,11 @@ def build_query_sql() -> str:
                         WHEN d.documenttype IS NULL THEN 0
                         ELSE 1
                     END AS controllo_documentType
-            FROM gold_base_senza_feedback s
+            FROM ssda1198_gold_base_senza_feedback s
+            -- La presenza di un fine recapito SILVER ammissibile e' obbligatoria.
+            -- INNER (non SEMI) per recuperare anche i campi SILVER dei controlli.
+            INNER JOIN temp_ultimi_eventi_silver_postalizzazione t
+                ON s.requestid = t.requestid
             LEFT JOIN temp_demat d
                 ON d.requestid = s.requestid
             AND d.rn_demat = 1
@@ -1042,8 +1074,6 @@ def build_query_sql() -> str:
                 ON s.iun = n.iun
             LEFT JOIN payment_timeline pt
                 ON s.iun = pt.iun
-            LEFT JOIN temp_ultimi_eventi_silver_postalizzazione t
-                ON s.requestid = t.requestid
         ),
 
         temp_postalizzazione AS (
@@ -1054,19 +1084,19 @@ def build_query_sql() -> str:
                 -- rendicontazione rispetto agli eventi pertinenti, inclusi i GOLD.
                 CASE
                     WHEN s.flag_tracker_attivo = 0 THEN 0
-                    WHEN s.fine_recapito_rendicontazione_silver IS NULL THEN 1
+                    WHEN s.fine_recapito_rendicontazione_silver_ita IS NULL THEN 1
                     WHEN
-                        CAST(s.certificazione_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.demat_23l_ar_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.demat_plico_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.demat_arcad_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.tentativo_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.messaingiacenza_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-                        OR CAST(s.accettazione_23l_recag012_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
+                        CAST(s.certificazione_recapito_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.demat_23l_ar_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.demat_plico_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.demat_arcad_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.tentativo_recapito_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.messaingiacenza_recapito_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
+                        OR CAST(s.accettazione_23l_recag012_data_rendicontazione AS TIMESTAMP_NTZ) > s.fine_recapito_rendicontazione_silver_ita
                     THEN 1 ELSE 0
                 END AS controllo_rendicontazione_ordinata,
                 IF(
-                    fine_recapito_stato IN (
+                    fine_recapito_stato_silver IN (
                         'RECRS003C','RECRS004C','RECRS005C','RECRN003C','RECRN004C','RECRN005C',
                         'RECAG005C','RECAG006C','RECAG007C','RECAG008C'
                     )
@@ -1074,7 +1104,7 @@ def build_query_sql() -> str:
                     1, 0
                 ) AS assenza_inesito,
                 IF(
-                    fine_recapito_stato IN (
+                    fine_recapito_stato_silver IN (
                         'RECRS003C','RECRS004C','RECRS005C','RECRN003C','RECRN004C','RECRN005C',
                         'RECAG005C','RECAG006C','RECAG007C','RECAG008C'
                     )
@@ -1083,10 +1113,10 @@ def build_query_sql() -> str:
                 ) AS assenza_messa_in_giacenza,
                 IF(certificazione_recapito_stato IS NULL, 1, 0) AS assenza_pre_esito,
                 IF(
-                        fine_recapito_stato NOT IN ('RECRS001C','RECRS003C', 'RECRSI003C')
+                        fine_recapito_stato_silver NOT IN ('RECRS001C','RECRS003C', 'RECRSI003C')
                         AND (
                             (
-                                fine_recapito_stato IN ('RECAG008C')
+                                fine_recapito_stato_silver IN ('RECAG008C')
                                 AND (
                                     demat_23l_ar_stato IS NULL
                                     OR demat_plico_stato IS NULL
@@ -1102,24 +1132,24 @@ def build_query_sql() -> str:
                     ) AS assenza_dematerializzazione_23l_ar_plico,
                 IF(
                     prodotto = '890'
-                    AND fine_recapito_stato IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
+                    AND fine_recapito_stato_silver IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
                     AND demat_arcad_data_rendicontazione IS NULL,
                     1, 0
                 ) AS assenza_demat_ARCAD,
                 IF(
                     prodotto = '890'
-                    AND fine_recapito_stato IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
+                    AND fine_recapito_stato_silver IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
                     AND accettazione_23l_recag012_data IS NULL,
                     1, 0
                 ) AS assenza_RECAG012,
                     IF(
-                        fine_recapito_stato IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
+                        fine_recapito_stato_silver IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
                         AND tentativo_recapito_stato IS NULL,
                         1,
                         0
                     ) AS assenza_avviato_estero,
                     IF(
-                        fine_recapito_stato IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
+                        fine_recapito_stato_silver IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
                         AND messaingiacenza_recapito_stato IS NULL,
                         1,
                         0
@@ -1201,6 +1231,9 @@ def build_query_sql() -> str:
                 t.pcretry_rank,
                 t.attempt_rank,
                 t.attempt_number,
+                t.tentativo_recapito_stato_silver,
+                t.tentativo_recapito_data_silver,
+                t.tentativo_recapito_rendicontazione_silver,
                 t.certificazione_recapito_stato_silver,
                 t.certificazione_recapito_data_silver,
                 t.certificazione_recapito_rendicontazione_silver,
@@ -1213,7 +1246,6 @@ def build_query_sql() -> str:
                 t.demat_data_silver,
                 t.demat_rendicontazione_silver,
                 t.flag_multi_destinatario,
-                t.flag_ultima_postalizzazione,
                 t.flag_prodotto_estero,
                 t.flag_destinatario_deceduto,
                 t.flag_esiti_mancanti,
@@ -1263,7 +1295,7 @@ def build_query_sql() -> str:
                         OR flag_esiti_mancanti = 1
                         OR controllo_documentType = 1
                     )
-                    AND fine_recapito_stato IS NOT NULL
+                    AND fine_recapito_stato_silver IS NOT NULL
                         THEN 'Errore rendicontazione/assenza eventi intermedi'
                     WHEN (
                         controllo_causale = 0
@@ -1290,7 +1322,6 @@ def build_query_sql() -> str:
 
         finale_filtrato AS (
             SELECT
-                CAST(CURRENT_DATE() AS STRING) AS data_estrazione,
                 CAST(CURRENT_DATE() AS STRING) AS data_prima_estrazione,
                 CONCAT(
                     DATE_FORMAT(DATE_SUB(CURRENT_DATE(), PMOD(DAYOFWEEK(CURRENT_DATE()) + 5, 7)), 'yyyyMMdd'),
@@ -1349,6 +1380,9 @@ def build_query_sql() -> str:
                 pcretry_rank,
                 attempt_rank,
                 attempt_number,
+                tentativo_recapito_stato_silver,
+                tentativo_recapito_data_silver,
+                tentativo_recapito_rendicontazione_silver,
                 certificazione_recapito_stato_silver,
                 certificazione_recapito_data_silver,
                 certificazione_recapito_rendicontazione_silver,
@@ -1385,28 +1419,51 @@ def build_query_sql() -> str:
                 cluster_mancato_feedback_analogico,
                 dettaglio_rendicontazione
             FROM finale
-            WHERE flag_ultima_postalizzazione = 1
-            AND (
-                    COALESCE(certificazione_recapito_stato, '') NOT IN (
-                        'RECRS006','RECRS013','RECRN006','RECRN013','RECAG004','RECAG013'
-                    )
-                    OR certificazione_recapito_stato IS NULL
-            )
         )
 
         SELECT *
         FROM finale_filtrato
-        WHERE 1=1
-        AND cluster_mancato_feedback_analogico = 'Oggetto con rendicontazione corretta'
+        WHERE cluster_mancato_feedback_analogico = 'Oggetto con rendicontazione corretta'
         ;
     """
-    return query
 
 
-def run_query(spark: SparkSession):
-    logging.info("Esecuzione query base...")
-    query_sql = build_query_sql()
-    return spark.sql(query_sql)
+def persist_as_view(df, view_name: str, frames):
+    # Cache lazy: nessun count aggiuntivo; il risultato finale materializza le due fasi.
+    df.persist(StorageLevel.MEMORY_AND_DISK)
+    frames.append((df, view_name))
+    df.createOrReplaceTempView(view_name)
+    logging.info("Registrata vista temporanea persistita: %s", view_name)
+
+
+def release_persisted(spark: SparkSession, frames):
+    # Ordine inverso delle dipendenze; se il rilascio fallisce, riproviamo nel finally.
+    for idx in range(len(frames) - 1, -1, -1):
+        frame, view_name = frames[idx]
+        try:
+            frame.unpersist(blocking=True)
+            spark.catalog.dropTempView(view_name)
+            frames.pop(idx)
+            logging.info("Rilasciata cache/vista: %s", view_name)
+        except Exception:
+            logging.exception("Impossibile liberare cache/vista: %s", view_name)
+
+
+def run_query(spark: SparkSession, frames):
+    # Cache 1: perimetro dopo gli anti-join, riusato da SILVER e arricchimenti.
+    persist_as_view(
+        spark.sql(build_gold_base_sql()),
+        "ssda1198_gold_base_senza_feedback",
+        frames,
+    )
+    # Cache 2: solo eventi SILVER del perimetro, riusati da ranking e allegati.
+    persist_as_view(
+        spark.sql(build_silver_events_sql()),
+        "ssda1198_silver_eventi_postalizzazione",
+        frames,
+    )
+    logging.info("Preparazione query finale sui perimetri persistiti...")
+    return spark.sql(build_query_sql())
 
 
 # ---------------- STORICO E RIEPILOGO ----------------
@@ -1428,27 +1485,38 @@ def attach_first_detection(
 ):
     """Conserva solo la prima osservazione; non conserva righe uscite dallo stock.
 
-    Se lo storico non ha ancora il nuovo schema, riparte una baseline controllata.
-    Il confronto e' interno: non filtra mai lo stock destinato a GO.
+    Il delta e' la differenza tra requestid correnti e precedenti, non un filtro sulla data.
+    Una baseline vuota e' ammessa; uno storico non vuoto senza schema valido blocca il run.
     """
     must_have = {"requestid", COL_FIRST_DATE, COL_FIRST_WEEK}
     old_valid_schema = must_have.issubset(df_previous.columns)
     baseline = not old_valid_schema
+    if baseline and not df_previous.empty:
+        raise ValueError(
+            "Storico GSheet non vuoto senza colonne di prima rilevazione: "
+            "non sovrascrivo il foglio e non genero CSV delta"
+        )
     result = df_current.copy()
     if "requestid" not in result.columns:
         raise ValueError("Colonna requestid assente dall'estrazione corrente")
-    if result["requestid"].duplicated().any():
+    if (
+        result["requestid"].isna().any()
+        or result["requestid"].astype(str).str.strip().isin(["", "-"]).any()
+    ):
+        raise ValueError("requestid assenti o vuoti nell'estrazione corrente")
+    if result["requestid"].astype(str).duplicated().any():
         raise ValueError(
             "requestid duplicati nell'estrazione: impossibile tracciare lo storico"
         )
-    # Il giorno del job sostituisce il campo tecnico della query manuale.
-    result["data_estrazione"] = today
+    # La data del run serve solo per le nuove prime rilevazioni.
     result[COL_FIRST_DATE] = today
     result[COL_FIRST_WEEK] = week_label(today)
     old_ids = set()
     if old_valid_schema and not df_previous.empty:
         old = df_previous.loc[:, ["requestid", COL_FIRST_DATE, COL_FIRST_WEEK]].copy()
         old["requestid"] = old["requestid"].astype(str)
+        if old["requestid"].str.strip().isin(["", "-", "None", "nan"]).any():
+            raise ValueError("requestid assenti o vuoti nel GSheet precedente")
         if old["requestid"].duplicated().any():
             raise ValueError(
                 "requestid duplicati nel GSheet precedente: non aggiorno lo storico"
@@ -1472,13 +1540,66 @@ def attach_first_detection(
             result.at[idx, COL_FIRST_DATE] = first_date
             result.at[idx, COL_FIRST_WEEK] = first_week
     current_ids = set(result["requestid"].astype(str))
-    new = len(current_ids - old_ids)
+    new_ids = current_ids - old_ids
     exited = len(old_ids - current_ids)
-    # Nella prima esecuzione con il nuovo schema non esiste una base storica
-    # confrontabile: non presentare 0 come numero certo di oggetti usciti.
+    # Se il tab non contiene ancora uno schema storico, non presentare 0
+    # come numero certo di oggetti usciti.
     # Nei run successivi il conteggio e' una differenza tra gli stock, non
     # una prova di avvenuta generazione del feedback analogico.
-    return result, baseline, new, "N/A - baseline iniziale" if baseline else exited
+    return result, baseline, new_ids, "N/A - baseline iniziale" if baseline else exited
+
+
+def csv_export_flags() -> dict[str, bool]:
+    """Configurazione unica degli export; nessuna dipendenza tra i quattro flag."""
+    flags = {
+        "completo": EXPORT_CSV_COMPLETO,
+        "delta": EXPORT_CSV_DELTA,
+        "dettaglio_AR_pre_tracker_completo": EXPORT_CSV_AR_PRE_TRACKER_COMPLETO,
+        "dettaglio_AR_pre_tracker_delta": EXPORT_CSV_AR_PRE_TRACKER_DELTA,
+    }
+    if any(
+        type(value) not in (bool, int) or value not in (0, 1)
+        for value in flags.values()
+    ):
+        raise ValueError("I flag CSV devono essere True/False oppure 1/0")
+    return {key: bool(value) for key, value in flags.items()}
+
+
+def build_enabled_csvs(
+    enriched: pd.DataFrame, new_ids: set[str], flags: dict[str, bool]
+) -> dict[str, pd.DataFrame]:
+    """Costruisce solo i CSV abilitati, con proiezione diretta delle colonne RAW.
+
+    Le maschere delta e AR sono calcolate solo se servono. Il filtro delta
+    usa i requestid, non la data di prima estrazione. Nessuna conversione
+    dei timestamp e nessuna modifica al DataFrame dello stock GSheet.
+    """
+    outputs = {}
+    if not any(flags.values()):
+        return outputs
+
+    ar_full = "dettaglio_AR_pre_tracker_completo"
+    ar_delta = "dettaglio_AR_pre_tracker_delta"
+    if flags["delta"] or flags[ar_delta]:
+        mask_delta = enriched["requestid"].astype(str).isin(new_ids)
+        if int(mask_delta.sum()) != len(new_ids):
+            raise ValueError("CSV delta non coerente con i nuovi requestid")
+    if flags[ar_full] or flags[ar_delta]:
+        mask_ar = enriched["prodotto"].eq("AR") & pd.to_numeric(
+            enriched["flag_tracker_attivo"], errors="coerce"
+        ).eq(0)
+
+    if flags["completo"]:
+        outputs["completo"] = enriched.loc[:, list(CSV_BASE_COLUMNS)].copy()
+    if flags["delta"]:
+        outputs["delta"] = enriched.loc[mask_delta, list(CSV_BASE_COLUMNS)].copy()
+    if flags[ar_full]:
+        outputs[ar_full] = enriched.loc[mask_ar, list(CSV_AR_COLUMNS)].copy()
+    if flags[ar_delta]:
+        outputs[ar_delta] = enriched.loc[
+            mask_delta & mask_ar, list(CSV_AR_COLUMNS)
+        ].copy()
+    return outputs
 
 
 def weekly_summary(df_current: pd.DataFrame) -> pd.DataFrame:
@@ -1517,8 +1638,23 @@ def main():
         secondo_attempt_corrente=0,
         tracker_attivo_corrente=0,
         usciti_da_stock=0,
+        righe_csv_go="NON CARICATO",
+        righe_csv_ar_pre_tracker="NON CARICATO",
+        righe_csv_go_completo="NON CARICATO",
+        righe_csv_ar_pre_tracker_completo="NON CARICATO",
     )
     try:
+        flags = csv_export_flags()
+        for key, (label, log_key) in CSV_EXPORT_SPECS.items():
+            log[log_key] = "NON CARICATO" if flags[key] else "DISABILITATO"
+            logging.info(
+                "Export CSV %s: %s", label, "ATTIVO" if flags[key] else "DISABILITATO"
+            )
+        logging.info(
+            "Spark %s - session timezone: %s (GOLD assunta in orario italiano)",
+            spark.version,
+            spark.conf.get("spark.sql.session.timeZone"),
+        )
         creds = load_google_credentials(GOOGLE_SECRET_PATH)
         sheet = Sheet(
             sheet_id=SHEET_ID_OUTPUT, service_credentials=creds, id_mode="key"
@@ -1531,15 +1667,15 @@ def main():
         logging.info(
             "Avvio estrazione completa %s; prodotti attivi: %s", today, ACTIVE_PRODUCTS
         )
-        df_raw = run_query(spark).persist(StorageLevel.MEMORY_AND_DISK)
-        frames.append(df_raw)
-        # La GOLD e' a granularita' requestid. I join non devono moltiplicare
-        # le righe; non si applica alcuna deduplica e non si espongono metriche
-        # pre/post DISTINCT, non pertinenti a questo monitoraggio.
-        count_post = df_raw.count()
-        log["righe_settimana_corrente"] = count_post
-        # Un'unica conversione per il dettaglio, il CSV, le metriche e il riepilogo.
+        df_raw = run_query(spark, frames)
+        # Unica azione esplicita sul risultato finale: niente count Spark o cache finale.
+        # Le join devono preservare la granularita' requestid; nessuna deduplica.
         df_pd = df_raw.toPandas()
+        count_post = len(df_pd)
+        log["righe_settimana_corrente"] = count_post
+        logging.info("Estrazione Spark completata: %d righe", count_post)
+        # Nessuna altra azione Spark sui dati: rilascio prima degli export Google.
+        release_persisted(spark, frames)
         required = {
             "requestid",
             "attempt_number",
@@ -1547,6 +1683,12 @@ def main():
             "controllo_rendicontazione_ordinata",
             "fine_recapito_stato_silver",
             "fine_recapito_data_silver",
+            "prodotto",
+            "tentativo_recapito_stato_silver",
+            "tentativo_recapito_data_silver",
+            "tentativo_recapito_rendicontazione_silver",
+            "certificazione_recapito_stato_silver",
+            "certificazione_recapito_data_silver",
             "dettaglio_rendicontazione",
         }
         missing = required - set(df_pd.columns)
@@ -1562,7 +1704,7 @@ def main():
             raise ValueError(
                 "Attempt o dettaglio rendicontazione inattesi nell'estrazione"
             )
-        # Tutti gli oggetti restituiti devono superare il nuovo controllo.
+        # Verifica il superamento del controllo sull'ordine delle rendicontazioni.
         if (
             pd.to_numeric(df_pd["controllo_rendicontazione_ordinata"], errors="coerce")
             .ne(0)
@@ -1571,16 +1713,19 @@ def main():
             raise ValueError(
                 "Controllo ordine KO in un report di rendicontazione corretta"
             )
-        enriched, baseline, new, exited = attach_first_detection(df_pd, previous, today)
+        enriched, baseline, new_ids, exited = attach_first_detection(
+            df_pd, previous, today
+        )
+        new = len(new_ids)
         log["oggetti_nuovi_rispetto_precedente"] = (
             "N/A - baseline iniziale" if baseline else new
         )
         log["usciti_da_stock"] = exited
         if baseline:
             logging.info(
-                "Baseline iniziale: storico precedente con %d righe ma senza nuove colonne di prima rilevazione; "
-                "non e' possibile quantificare gli oggetti usciti o i nuovi rispetto al precedente schema.",
-                len(previous),
+                "Baseline iniziale: nessuno stock precedente disponibile; "
+                "tutti i %d oggetti correnti costituiscono il delta.",
+                new,
             )
         log["primo_attempt_corrente"] = int(attempts.eq(0).sum())
         log["secondo_attempt_corrente"] = int(attempts.eq(1).sum())
@@ -1600,20 +1745,33 @@ def main():
         weekly = weekly_summary(enriched)
         if int(weekly["numero_oggetti"].sum()) != count_post:
             raise ValueError("Riepilogo settimanale non coerente con lo stock")
-        # Il CSV non passa MAI dal confronto storico. Solo tre colonne, stock completo.
-        # Compatibilita': la data business viene esportata come ISO-8601 UTC con suffisso Z.
-        # I timestamp Europe/Rome rimangono invariati nel GSheet e nei controlli.
-        csv_three = enriched[
-            ["requestid", "fine_recapito_stato_silver", "fine_recapito_data_silver"]
-        ].copy()
-        csv_three["fine_recapito_data_silver"] = format_csv_business_timestamp_utc(
-            csv_three["fine_recapito_data_silver"]
+        # Lo stock GSheet e' indipendente dagli export. I CSV abilitati sono
+        # preparati prima degli upload (anche se vuoti, con le sole intestazioni).
+        # Gli export disabilitati non generano DataFrame, buffer o chiamate Drive.
+        csv_outputs = build_enabled_csvs(enriched, new_ids, flags)
+        csv_links = {}
+        filename_prefix = (
+            f"{start.astimezone(LOCAL_TZ):%Y%m%d}_{CSV_FILE_BASENAME}_senza_feedback"
         )
-        filename = f"{start.astimezone(LOCAL_TZ):%Y%m%d}_{CSV_FILE_BASENAME}_senza_feedback.csv"
-        # Prima il CSV GO, poi i tab interni: monitoriamo eventuali fallimenti.
-        drive_file = upload_csv_to_drive(
-            csv_three, creds, DRIVE_FOLDER_ID, filename, CSV_SEPARATOR
+        logging.info(
+            "Stock GSheet: %d; nuovi requestid: %d; CSV abilitati: %d/4",
+            count_post,
+            new,
+            len(csv_outputs),
         )
+        # Manteniamo gli upload prima dell'aggiornamento dello stock: in caso
+        # di KO durante gli upload non consumiamo il delta, anche se alcuni
+        # CSV sono gia' su Drive (nessuna transazione tra Drive e GSheet).
+        for key, csv_df in csv_outputs.items():
+            label, log_key = CSV_EXPORT_SPECS[key]
+            filename = f"{filename_prefix}_{key}.csv"
+            drive_file = upload_csv_to_drive(
+                csv_df, creds, DRIVE_FOLDER_ID, filename, CSV_SEPARATOR
+            )
+            log[log_key] = len(csv_df)
+            csv_links[key] = drive_file.get("webViewLink") or "-"
+        if not csv_outputs:
+            logging.info("Nessun CSV abilitato: proseguo con i soli output GSheet")
         export_to_sheets(enriched, creds, SHEET_ID_OUTPUT, TAB_OUTPUT)
         export_to_sheets(weekly, creds, SHEET_ID_OUTPUT, TAB_WEEKLY)
         end = now_utc_dt()
@@ -1627,19 +1785,27 @@ def main():
             build_slack_prefix(),
             "✅ *SUCCESS*",
             f"*Job:* {APP_NAME}",
-            f"*Modalità:* {'baseline' if baseline else 'stock completo'}",
-            f"*Stock CSV GO:* {count_post}",
+            f"*Modalità storico:* {'baseline' if baseline else 'confronto con il run precedente'}",
+            f"*Stock GSheet:* {count_post}",
             f"*Primo attempt:* {log['primo_attempt_corrente']}",
             f"*Secondo attempt:* {log['secondo_attempt_corrente']}",
             f"*Tracker attivo (post-attivazione):* {log['tracker_attivo_corrente']}",
             f"*Nuovi rispetto alla precedente estrazione:* {'N/A (baseline: ' + str(new) + ' oggetti correnti)' if baseline else new}",
             f"*Non più presenti rispetto alla precedente estrazione:* {exited}",
-            f"*CSV Drive:* {drive_file.get('webViewLink', '-')}",
             f"*Aggiornamento dati:* {log['max_date_str']}",
         ]
+        message.append(f"*CSV caricati:* {len(csv_links)}/4")
+        for key, (label, log_key) in CSV_EXPORT_SPECS.items():
+            if flags[key]:
+                message.append(
+                    f"*CSV {label}:* {log[log_key]} righe - {csv_links[key]}"
+                )
+            else:
+                message.append(f"*CSV {label}:* DISABILITATO")
         send_slack(webhook, "\n".join(message))
         logging.info(
-            "Job completato; nessuna logica delta applicata al CSV o al tab corrente"
+            "Job completato; GSheet stock completo, CSV caricati: %d/4",
+            len(csv_links),
         )
     except Exception:
         logging.exception("Errore nella generazione del report senza feedback")
@@ -1661,11 +1827,7 @@ def main():
         finally:
             raise
     finally:
-        for frame in reversed(frames):
-            try:
-                frame.unpersist()
-            except Exception:
-                logging.exception("Impossibile liberare DataFrame persistito")
+        release_persisted(spark, frames)
         spark.stop()
 
 
@@ -1675,9 +1837,10 @@ if __name__ == "__main__":
 # =============================================================================
 # QUERY SQL AUTONOMA - IMPALA / DBEAVER
 # -- SSDA-1198 | Query manuale completa per Impala / DBeaver
-# -- Business logic equivalente a build_query_sql() del job Spark; nessuna dipendenza da Spark SQL.
+# -- Business logic equivalente alle tre fasi SQL del job Spark; nessuna dipendenza da Spark SQL.
 # -- GOLD = TIMESTAMP in orario italiano (campione Impala 20/11/2026).
-# -- SILVER = stringhe UTC ISO-8601 con suffisso Z, convertite una sola volta in Europe/Rome.
+# -- SILVER = stringhe UTC RAW negli output; conversioni solo per ranking e controlli.
+# -- GOLD e tms_date_payment (derivato) restano in orario italiano.
 # -- L'estrazione autonoma non ricostruisce la prima rilevazione dal GSheet.
 # -- ATTENZIONE: CURRENT_DATE() nella sessione Impala dipende dal calendario del server;
 # -- per un run vicino alla mezzanotte verificare la data effettiva di esecuzione.
@@ -1757,26 +1920,24 @@ if __name__ == "__main__":
 #             AND s.attempt_rank = 1
 #             AND s.pcretry_rank = 1
 #             AND s.tms_cancelled IS NULL
-#             AND COALESCE(s.certificazione_recapito_stato, '') NOT IN (
+#             -- Anticipiamo i vincoli del cluster corretto: solo attempt 0/1,
+#             -- nessun flag WI7 e certificazione presente e non anomala (NOT IN esclude NULL).
+#             AND CAST(s.attempt_number AS INT) IN (0, 1)
+#             AND s.flag_wi7_report_postalizzazioni_incomplete = 0
+#             AND s.flag_wi7_consolidatore = 0
+#             AND s.certificazione_recapito_stato NOT IN (
 #                         'RECRS006','RECRS013','RECRN006','RECRN013','RECAG004','RECAG013'
 #                     )
-#             AND s.fine_recapito_data_rendicontazione IS NOT NULL
-#             AND CAST(s.fine_recapito_data_rendicontazione AS DATE) < DATE_SUB(CURRENT_DATE(), 2)
+#             -- Presenza e anzianita' del fine recapito verificate sulla SILVER dopo il ranking.
 #             -- RS e RIS temporaneamente esclusi dal perimetro corrente.
 #             -- Per riattivarli estendere il perimetro e decommentare gli status dedicati sotto.
 #             AND s.prodotto IN ('AR', 'RIR', '890')
 #         ),
-#         perimetro_iun_raw AS (
-#             SELECT DISTINCT
-#                 iun
-#             FROM gold_base_raw
-#         ),
+#         -- L'anti-join applica gia' il filtro di esistenza: nessun perimetro IUN preventivo.
 #         returned_to_sender_iun AS (
 #             SELECT
 #                 n.iun
-#             FROM  perimetro_iun_raw p
-#             INNER JOIN send.gold_notification_analytics n
-#                 ON n.iun = p.iun
+#             FROM send.gold_notification_analytics n
 #             WHERE n.tms_returned_to_sender IS NOT NULL
 #         ),
 #         gold_base AS (
@@ -1786,16 +1947,12 @@ if __name__ == "__main__":
 #             LEFT ANTI JOIN returned_to_sender_iun rts
 #                 ON gb.iun = rts.iun
 #         ),
-#         perimetro_iun_base AS (
-#             SELECT DISTINCT iun FROM gold_base
-#         ),
 #         send_analog_feedback AS (
 #             SELECT
 #                 tl.iun,
 #                 CAST(REGEXP_EXTRACT(tl.timelineelementid, 'RECINDEX_([0-9]+)', 1) AS INT) AS recindex_number,
 #                 CAST(REGEXP_EXTRACT(tl.timelineelementid, 'ATTEMPT_([0-9]+)', 1) AS INT) AS attempt_number
 #             FROM send.silver_timeline tl
-#             INNER JOIN perimetro_iun_base p ON tl.iun = p.iun
 #             WHERE tl.category = 'SEND_ANALOG_FEEDBACK'
 #         ),
 #         -- Il vincolo sull'assenza di feedback e' del report operativo, non dei
@@ -1807,28 +1964,25 @@ if __name__ == "__main__":
 #                 ON gb.iun = saf.iun
 #                 AND CAST(gb.recindex_number AS INT) = saf.recindex_number
 #                 AND CAST(gb.attempt_number AS INT) = saf.attempt_number
-#             WHERE CAST(gb.attempt_number AS INT) IN (0, 1)
-#         ),
-#         perimetro_requestid AS (
-#             SELECT DISTINCT requestid, iun, CAST(attempt_number AS INT) AS attempt_number
-#             FROM gold_base_senza_feedback
-#         ),
-#         perimetro_iun AS (
-#             SELECT DISTINCT iun FROM perimetro_requestid
 #         ),
 #
+#         -- Le SEMI JOIN filtrano per esistenza senza duplicare gli eventi.
 #         -- SILVER: statusdatetime/clientrequesttimestamp sono stringhe UTC con Z.
-#         -- La conversione a Europe/Rome avviene UNA SOLA VOLTA in temp_silver_postalizzazione.
+#         -- RAW immutato per gli output; il timestamp UTC serve solo al ranking e ai controlli.
 #         silver_eventi_postalizzazione AS (
 #             SELECT
 #                 REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') AS requestid,
 #                 ev.item.paperprogrstatus.statuscode AS statuscode,
 #                 ev.item.paperprogrstatus.deliveryfailurecause AS deliveryfailurecause_raw,
 #                 ev.item.paperprogrstatus.statusdatetime AS statusdatetime_raw,
-#                 ev.item.paperprogrstatus.clientrequesttimestamp AS clientrequesttimestamp_raw
+#                 ev.item.paperprogrstatus.clientrequesttimestamp AS clientrequesttimestamp_raw,
+#             CAST(REPLACE(REGEXP_REPLACE(
+#                 CASE WHEN LENGTH(ev.item.paperprogrstatus.clientrequesttimestamp) = 17
+#                      THEN CONCAT(SUBSTR(ev.item.paperprogrstatus.clientrequesttimestamp, 1, 16), ':00Z')
+#                      ELSE ev.item.paperprogrstatus.clientrequesttimestamp END, 'Z$', ''), 'T', ' ') AS TIMESTAMP) AS clientrequesttimestamp_utc
 #             FROM send.silver_postalizzazione p
 #             INNER JOIN p.eventslist ev
-#             INNER JOIN perimetro_requestid pr
+#             LEFT SEMI JOIN gold_base_senza_feedback pr
 #                 ON REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') = pr.requestid
 #         ),
 #
@@ -1842,12 +1996,16 @@ if __name__ == "__main__":
 #                     a.item.documenttype AS documenttype,
 #                     ROW_NUMBER() OVER (
 #                         PARTITION BY REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '')
-#                         ORDER BY ev.item.paperprogrstatus.clientrequesttimestamp DESC
+#                         ORDER BY CAST(REPLACE(REGEXP_REPLACE(
+#                             CASE WHEN LENGTH(ev.item.paperprogrstatus.clientrequesttimestamp) = 17
+#                                  THEN CONCAT(SUBSTR(ev.item.paperprogrstatus.clientrequesttimestamp, 1, 16), ':00Z')
+#                                  ELSE ev.item.paperprogrstatus.clientrequesttimestamp END, 'Z$', ''), 'T', ' ') AS TIMESTAMP) DESC NULLS LAST,
+#                         ev.item.paperprogrstatus.clientrequesttimestamp DESC NULLS LAST
 #                     ) AS rn_demat
 #                 FROM send.silver_postalizzazione p
 #                 INNER JOIN p.eventslist ev
 #                 INNER JOIN ev.item.paperprogrstatus.attachments a
-#                 INNER JOIN perimetro_requestid pr
+#                 LEFT SEMI JOIN gold_base_senza_feedback pr
 #                     ON REGEXP_REPLACE(p.requestid, '^pn-cons-000~', '') = pr.requestid
 #                 WHERE a.item.documenttype IN ('23L', 'AR')
 #             ) x
@@ -1860,34 +2018,22 @@ if __name__ == "__main__":
 #                 CASE WHEN deliveryfailurecause_raw IN
 #                     ('M01','M02','M03','M04','M05','M06','M07','M08','M09')
 #                     THEN deliveryfailurecause_raw ELSE NULL END AS deliveryfailurecause,
-#                 -- SILVER: stringa ISO-8601 UTC (Z) -> timestamp con orario italiano.
-#                 -- Si rimuove Z PRIMA del CAST per evitare la doppia conversione.
-#                 FROM_UTC_TIMESTAMP(
+#                 -- Conserviamo le stringhe RAW per GSheet/CSV senza riformattarle.
+#                 -- I timestamp tecnici UTC servono al ranking e alle uguaglianze SILVER.
+#                 statusdatetime_raw,
+#                 clientrequesttimestamp_raw,
+#                 CASE WHEN tipo <> 'TENTATIVO_RECAPITO' THEN
 #                     CAST(REPLACE(REGEXP_REPLACE(
-#                         CASE
-#                             WHEN LENGTH(statusdatetime_raw) = 17 THEN CONCAT(
-#                                 SUBSTR(statusdatetime_raw, 1, 16), ':00Z'
-#                             )
-#                             ELSE statusdatetime_raw
-#                         END, 'Z$', ''), 'T', ' ') AS TIMESTAMP),
-#                     'Europe/Rome'
-#                 ) AS statusdatetime,
-#                 -- SILVER: stringa ISO-8601 UTC (Z) -> timestamp con orario italiano.
-#                 -- Si rimuove Z PRIMA del CAST per evitare la doppia conversione.
-#                 FROM_UTC_TIMESTAMP(
-#                     CAST(REPLACE(REGEXP_REPLACE(
-#                         CASE
-#                             WHEN LENGTH(clientrequesttimestamp_raw) = 17 THEN CONCAT(
-#                                 SUBSTR(clientrequesttimestamp_raw, 1, 16), ':00.000Z'
-#                             )
-#                             ELSE clientrequesttimestamp_raw
-#                         END, 'Z$', ''), 'T', ' ') AS TIMESTAMP),
-#                     'Europe/Rome'
-#                 ) AS clientrequesttimestamp,
+#                         CASE WHEN LENGTH(statusdatetime_raw) = 17
+#                              THEN CONCAT(SUBSTR(statusdatetime_raw, 1, 16), ':00Z')
+#                              ELSE statusdatetime_raw END, 'Z$', ''), 'T', ' ') AS TIMESTAMP)
+#                 END AS statusdatetime_utc,
+#                 clientrequesttimestamp_utc,
 #                 tipo,
 #                 ROW_NUMBER() OVER (
 #                     PARTITION BY requestid, tipo
-#                     ORDER BY clientrequesttimestamp_raw DESC
+#                     ORDER BY clientrequesttimestamp_utc DESC NULLS LAST,
+#                         clientrequesttimestamp_raw DESC NULLS LAST
 #                 ) AS rn
 #             FROM (
 #                 SELECT
@@ -1896,6 +2042,7 @@ if __name__ == "__main__":
 #                     se.deliveryfailurecause_raw,
 #                     se.statusdatetime_raw,
 #                     se.clientrequesttimestamp_raw,
+#                     se.clientrequesttimestamp_utc,
 #                     CASE
 #                         WHEN se.statuscode IN (
 #                             -- RS temporaneamente escluso:
@@ -1920,6 +2067,14 @@ if __name__ == "__main__":
 #                             -- RIS temporaneamente escluso: 'RECRSI004B',
 #                             'RECRI003B','RECRI004B'
 #                         ) THEN 'DEMAT_RECAPITO'
+#                         WHEN se.statuscode IN (
+#                            -- RS temporaneamente escluso:
+#                            -- 'RECRS010','RECRS001C','RECRS002A','RECRS002D',
+#                            'RECRN010','RECRN001A','RECRN002A','RECRN002D',
+#                            'RECAG010','RECAG001A','RECAG002A','RECAG003A','RECAG003D',
+#                            -- RIS temporaneamente escluso: 'RECRSI001',
+#                            'RECRI001')
+#                            THEN 'TENTATIVO_RECAPITO'
 #                         ELSE NULL
 #                     END AS tipo
 #                 FROM silver_eventi_postalizzazione se
@@ -1935,18 +2090,32 @@ if __name__ == "__main__":
 #                 requestid,
 #                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statuscode END) AS fine_recapito_stato,
 #                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN deliveryfailurecause END) AS fine_recapito_deliveryfailurecause,
-#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime END) AS fine_recapito_data,
-#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp END) AS fine_recapito_rendicontazione,
+#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime_raw END) AS fine_recapito_data,
+#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp_raw END) AS fine_recapito_rendicontazione,
 #                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statuscode END) AS certificazione_recapito_stato,
-#                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime END) AS certificazione_recapito_data,
-#                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN clientrequesttimestamp END) AS certificazione_recapito_rendicontazione,
+#                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime_raw END) AS certificazione_recapito_data,
+#                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN clientrequesttimestamp_raw END) AS certificazione_recapito_rendicontazione,
 #                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statuscode END) AS demat_recapito_stato,
 #                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN deliveryfailurecause END) AS demat_recapito_deliveryfailurecause,
-#                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime END) AS demat_recapito_data,
-#                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN clientrequesttimestamp END) AS demat_recapito_rendicontazione
+#                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime_raw END) AS demat_recapito_data,
+#                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN clientrequesttimestamp_raw END) AS demat_recapito_rendicontazione,
+#                 MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN statuscode END) AS tentativo_recapito_stato,
+#                 MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN statusdatetime_raw END) AS tentativo_recapito_data,
+#                 MAX(CASE WHEN tipo = 'TENTATIVO_RECAPITO' THEN clientrequesttimestamp_raw END) AS tentativo_recapito_rendicontazione,
+#                 -- Campi tecnici: stesso evento rn = 1, mai esposti nel report.
+#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN statusdatetime_utc END) AS fine_recapito_data_utc,
+#                 MAX(CASE WHEN tipo = 'CERTIFICAZIONE_RECAPITO' THEN statusdatetime_utc END) AS certificazione_recapito_data_utc,
+#                 MAX(CASE WHEN tipo = 'DEMAT_RECAPITO' THEN statusdatetime_utc END) AS demat_recapito_data_utc,
+#                 MAX(CASE WHEN tipo = 'FINE_RECAPITO' THEN clientrequesttimestamp_utc END) AS fine_recapito_rendicontazione_utc
 #             FROM temp_silver_postalizzazione
 #             WHERE rn = 1
 #             GROUP BY requestid
+#             -- D-2 sulla data di rendicontazione dell'ULTIMO fine recapito SILVER.
+#             -- Dopo rn = 1: non recuperare eventi precedenti se l'ultimo e' recente.
+#             -- HAVING esclude anche i requestid senza fine recapito rendicontato.
+#             HAVING CAST(FROM_UTC_TIMESTAMP(MAX(CASE WHEN tipo = 'FINE_RECAPITO'
+#                                  THEN clientrequesttimestamp_utc END), 'Europe/Rome') AS DATE)
+#                    < DATE_SUB(CURRENT_DATE(), 2)
 #         ),
 #
 #         temp_silver_notification AS (
@@ -1954,30 +2123,39 @@ if __name__ == "__main__":
 #                 sn.iun,
 #                 sn.senderdenomination
 #             FROM send.silver_notification sn
-#             INNER JOIN perimetro_iun p
+#             LEFT SEMI JOIN gold_base_senza_feedback p
 #                 ON sn.iun = p.iun
 #         ),
 #
 #         payment_timeline AS (
-#             -- Recupera l'evidenza di pagamento dalla timeline SILVER per gli IUN del perimetro.
+#             -- Ultimo PAYMENT per IUN: conserviamo il valore RAW dell'evento selezionato.
+#             -- La versione italiana serve solo al confronto con il pagamento GOLD.
 #             SELECT
-#                 tl.iun,
-#                 -- SILVER PAYMENT: eventTimestamp e' UTC (Z); per il confronto
-#                 -- con GOLD si converte una sola volta in orario Europe/Rome.
-#                 -- MAX mantiene la selezione dell'ultimo PAYMENT per IUN.
-#                 MAX(
-#                     FROM_UTC_TIMESTAMP(
+#                 iun,
+#                 payment_raw AS tms_payment_silver,
+#                 FROM_UTC_TIMESTAMP(payment_utc, 'Europe/Rome') AS tms_payment_silver_ita
+#             FROM (
+#                 SELECT
+#                     iun, payment_raw, payment_utc,
+#                     ROW_NUMBER() OVER (
+#                         PARTITION BY iun
+#                         ORDER BY payment_utc DESC NULLS LAST, payment_raw DESC NULLS LAST
+#                     ) AS rn_payment
+#                 FROM (
+#                     SELECT
+#                         tl.iun,
+#                         get_json_object(tl.details, '$.eventTimestamp') AS payment_raw,
 #                         CAST(REPLACE(REGEXP_REPLACE(
-#                             get_json_object(tl.details, '$.eventTimestamp'),
-#                             'Z$', ''), 'T', ' ') AS TIMESTAMP),
-#                         'Europe/Rome'
-#                     )
-#                 ) AS tms_payment_silver
-#             FROM send.silver_timeline tl
-#             INNER JOIN perimetro_iun p
-#                 ON tl.iun = p.iun
-#             WHERE tl.category = 'PAYMENT'
-#             GROUP BY tl.iun
+#                             CASE WHEN LENGTH(get_json_object(tl.details, '$.eventTimestamp')) = 17
+#                                  THEN CONCAT(SUBSTR(get_json_object(tl.details, '$.eventTimestamp'), 1, 16), ':00Z')
+#                                  ELSE get_json_object(tl.details, '$.eventTimestamp') END, 'Z$', ''), 'T', ' ') AS TIMESTAMP) AS payment_utc
+#                     FROM send.silver_timeline tl
+#                     LEFT SEMI JOIN gold_base_senza_feedback p
+#                         ON tl.iun = p.iun
+#                     WHERE tl.category = 'PAYMENT'
+#                 ) pay
+#             ) ranked_pay
+#             WHERE rn_payment = 1
 #         ),
 #
 #         temp_gold_notification_analytics AS (
@@ -1988,7 +2166,7 @@ if __name__ == "__main__":
 #                 n.tms_date_payment AS tms_payment_gold,
 #                 n.type_notif
 #             FROM send.gold_notification_analytics n
-#             INNER JOIN perimetro_iun p
+#             LEFT SEMI JOIN gold_base_senza_feedback p
 #                 ON n.iun = p.iun
 #         ),
 #
@@ -2050,17 +2228,13 @@ if __name__ == "__main__":
 #                 s.perfezionamento_stato,
 #                 s.perfezionamento_stato_dettagli,
 #                 s.tms_cancelled,
-#                 -- GOLD: timestamp di pagamento gia' rappresentato in ora italiana.
-#                 -- SILVER: ultimo PAYMENT, originariamente UTC, ora in Europe/Rome.
-#                 -- Si espongono entrambi; tms_date_payment conserva il minimo
-#                 -- disponibile tra le due evidenze (non incide sul cluster). Per PAYMENT la semantica
-#                 -- temporale andra' validata separatamente: non incide sul cluster.
+#                 -- GOLD in ora italiana; SILVER RAW in UTC. Il derivato e' in ora italiana.
 #                 n.tms_payment_gold,
 #                 pt.tms_payment_silver,
 #                 CASE
-#                     WHEN n.tms_payment_gold IS NULL THEN pt.tms_payment_silver
-#                     WHEN pt.tms_payment_silver IS NULL THEN n.tms_payment_gold
-#                     ELSE LEAST(n.tms_payment_gold, pt.tms_payment_silver)
+#                     WHEN n.tms_payment_gold IS NULL THEN pt.tms_payment_silver_ita
+#                     WHEN pt.tms_payment_silver_ita IS NULL THEN n.tms_payment_gold
+#                     ELSE LEAST(n.tms_payment_gold, pt.tms_payment_silver_ita)
 #                 END AS tms_date_payment,
 #                 s.flag_wi7_consolidatore,
 #                 s.flag_wi7_report_postalizzazioni_incomplete,
@@ -2076,6 +2250,11 @@ if __name__ == "__main__":
 #                     -- 890: non risulta una data di attivazione.
 #                     ELSE 0
 #                 END AS flag_tracker_attivo,
+#                 t.tentativo_recapito_stato AS tentativo_recapito_stato_silver,
+#                 t.tentativo_recapito_data AS tentativo_recapito_data_silver,
+#                 t.tentativo_recapito_rendicontazione AS tentativo_recapito_rendicontazione_silver,
+#                 -- Solo per il controllo misto GOLD/SILVER post-tracker.
+#                 FROM_UTC_TIMESTAMP(t.fine_recapito_rendicontazione_utc, 'Europe/Rome') AS fine_recapito_rendicontazione_silver_ita,
 #                 t.certificazione_recapito_stato AS certificazione_recapito_stato_silver,
 #                 t.certificazione_recapito_data AS certificazione_recapito_data_silver,
 #                 t.certificazione_recapito_rendicontazione AS certificazione_recapito_rendicontazione_silver,
@@ -2089,10 +2268,6 @@ if __name__ == "__main__":
 #                 t.demat_recapito_rendicontazione AS demat_rendicontazione_silver,
 #                 d.documenttype,
 #                 CASE WHEN n.type_notif = 'MULTI' THEN 1 ELSE 0 END AS flag_multi_destinatario,
-#                 CASE
-#                     WHEN s.attempt_rank = 1 AND s.pcretry_rank = 1 THEN 1
-#                     ELSE 0
-#                 END AS flag_ultima_postalizzazione,
 #                 s.flag_prodotto_estero,
 #                 CASE
 #                     WHEN s.certificazione_recapito_dettagli IN ('M02') THEN 1
@@ -2139,8 +2314,8 @@ if __name__ == "__main__":
 #                         ELSE 1
 #                     END AS controllo_inesito_casi_giacenza,
 #                 CASE
-#                         -- Casi con solo stato finale: non si richiede una tripletta A/B/C.
-#                         WHEN s.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
+#                         -- Casi con solo stato finale SILVER: non si richiede una tripletta A/B/C.
+#                         WHEN t.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
 #                         WHEN s.certificazione_recapito_stato = 'RECRN001A'
 #                                 AND (s.demat_23l_ar_stato = 'RECRN001B' OR s.demat_plico_stato = 'RECRN001B' OR s.demat_arcad_stato = 'RECRN001B')
 #                                 AND t.fine_recapito_stato = 'RECRN001C' THEN 0
@@ -2224,11 +2399,11 @@ if __name__ == "__main__":
 #                     END AS controllo_tripletta,
 #                 CASE
 #                     -- Casi business in cui è prevista la sola data di fine recapito.
-#                     WHEN s.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
-#                     WHEN t.demat_recapito_data IS NULL
-#                          AND CAST(t.certificazione_recapito_data AS TIMESTAMP) = CAST(t.fine_recapito_data AS TIMESTAMP) THEN 0
-#                     WHEN CAST(t.certificazione_recapito_data AS TIMESTAMP) = CAST(t.demat_recapito_data AS TIMESTAMP)
-#                          AND CAST(t.demat_recapito_data AS TIMESTAMP) = CAST(t.fine_recapito_data AS TIMESTAMP) THEN 0
+#                     WHEN t.fine_recapito_stato IN ('RECRS001C','RECRS003C', 'RECRSI003C') THEN 0
+#                     WHEN t.demat_recapito_data_utc IS NULL
+#                          AND t.certificazione_recapito_data_utc = t.fine_recapito_data_utc THEN 0
+#                     WHEN t.certificazione_recapito_data_utc = t.demat_recapito_data_utc
+#                          AND t.demat_recapito_data_utc = t.fine_recapito_data_utc THEN 0
 #                     ELSE 1
 #                 END AS controllo_date_business,
 #                 CASE
@@ -2268,6 +2443,10 @@ if __name__ == "__main__":
 #                         ELSE 1
 #                     END AS controllo_documentType
 #             FROM gold_base_senza_feedback s
+#             -- La presenza di un fine recapito SILVER ammissibile e' obbligatoria.
+#             -- INNER (non SEMI) per recuperare anche i campi SILVER dei controlli.
+#             INNER JOIN temp_ultimi_eventi_silver_postalizzazione t
+#                 ON s.requestid = t.requestid
 #             LEFT JOIN temp_demat d
 #                 ON d.requestid = s.requestid
 #             AND d.rn_demat = 1
@@ -2277,8 +2456,6 @@ if __name__ == "__main__":
 #                 ON s.iun = n.iun
 #             LEFT JOIN payment_timeline pt
 #                 ON s.iun = pt.iun
-#             LEFT JOIN temp_ultimi_eventi_silver_postalizzazione t
-#                 ON s.requestid = t.requestid
 #         ),
 #
 #         temp_postalizzazione AS (
@@ -2291,19 +2468,19 @@ if __name__ == "__main__":
 #                 -- per GOLD non si applica una seconda conversione.
 #                 CASE
 #                     WHEN s.flag_tracker_attivo = 0 THEN 0
-#                     WHEN s.fine_recapito_rendicontazione_silver IS NULL THEN 1
+#                     WHEN s.fine_recapito_rendicontazione_silver_ita IS NULL THEN 1
 #                     WHEN
-#                         CAST(s.certificazione_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.demat_23l_ar_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.demat_plico_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.demat_arcad_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.tentativo_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.messaingiacenza_recapito_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
-#                         OR CAST(s.accettazione_23l_recag012_data_rendicontazione AS TIMESTAMP) > CAST(s.fine_recapito_rendicontazione_silver AS TIMESTAMP)
+#                         CAST(s.certificazione_recapito_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.demat_23l_ar_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.demat_plico_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.demat_arcad_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.tentativo_recapito_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.messaingiacenza_recapito_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
+#                         OR CAST(s.accettazione_23l_recag012_data_rendicontazione AS TIMESTAMP) > s.fine_recapito_rendicontazione_silver_ita
 #                     THEN 1 ELSE 0
 #                 END AS controllo_rendicontazione_ordinata,
 #                 IF(
-#                     fine_recapito_stato IN (
+#                     fine_recapito_stato_silver IN (
 #                         'RECRS003C','RECRS004C','RECRS005C','RECRN003C','RECRN004C','RECRN005C',
 #                         'RECAG005C','RECAG006C','RECAG007C','RECAG008C'
 #                     )
@@ -2311,7 +2488,7 @@ if __name__ == "__main__":
 #                     1, 0
 #                 ) AS assenza_inesito,
 #                 IF(
-#                     fine_recapito_stato IN (
+#                     fine_recapito_stato_silver IN (
 #                         'RECRS003C','RECRS004C','RECRS005C','RECRN003C','RECRN004C','RECRN005C',
 #                         'RECAG005C','RECAG006C','RECAG007C','RECAG008C'
 #                     )
@@ -2320,10 +2497,10 @@ if __name__ == "__main__":
 #                 ) AS assenza_messa_in_giacenza,
 #                 IF(certificazione_recapito_stato IS NULL, 1, 0) AS assenza_pre_esito,
 #                 IF(
-#                         fine_recapito_stato NOT IN ('RECRS001C','RECRS003C', 'RECRSI003C')
+#                         fine_recapito_stato_silver NOT IN ('RECRS001C','RECRS003C', 'RECRSI003C')
 #                         AND (
 #                             (
-#                                 fine_recapito_stato IN ('RECAG008C')
+#                                 fine_recapito_stato_silver IN ('RECAG008C')
 #                                 AND (
 #                                     demat_23l_ar_stato IS NULL
 #                                     OR demat_plico_stato IS NULL
@@ -2339,24 +2516,24 @@ if __name__ == "__main__":
 #                     ) AS assenza_dematerializzazione_23l_ar_plico,
 #                 IF(
 #                     prodotto = '890'
-#                     AND fine_recapito_stato IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
+#                     AND fine_recapito_stato_silver IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
 #                     AND demat_arcad_data_rendicontazione IS NULL,
 #                     1, 0
 #                 ) AS assenza_demat_ARCAD,
 #                 IF(
 #                     prodotto = '890'
-#                     AND fine_recapito_stato IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
+#                     AND fine_recapito_stato_silver IN ('RECAG005C','RECAG006C','RECAG007C','RECAG008C')
 #                     AND accettazione_23l_recag012_data IS NULL,
 #                     1, 0
 #                 ) AS assenza_RECAG012,
 #                     IF(
-#                         fine_recapito_stato IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
+#                         fine_recapito_stato_silver IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
 #                         AND tentativo_recapito_stato IS NULL,
 #                         1,
 #                         0
 #                     ) AS assenza_avviato_estero,
 #                     IF(
-#                         fine_recapito_stato IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
+#                         fine_recapito_stato_silver IN ('RECRSI003C','RECRSI004C','RECRI003C','RECRI004C')
 #                         AND messaingiacenza_recapito_stato IS NULL,
 #                         1,
 #                         0
@@ -2438,6 +2615,9 @@ if __name__ == "__main__":
 #                 t.pcretry_rank,
 #                 t.attempt_rank,
 #                 t.attempt_number,
+#                 t.tentativo_recapito_stato_silver,
+#                 t.tentativo_recapito_data_silver,
+#                 t.tentativo_recapito_rendicontazione_silver,
 #                 t.certificazione_recapito_stato_silver,
 #                 t.certificazione_recapito_data_silver,
 #                 t.certificazione_recapito_rendicontazione_silver,
@@ -2450,7 +2630,6 @@ if __name__ == "__main__":
 #                 t.demat_data_silver,
 #                 t.demat_rendicontazione_silver,
 #                 t.flag_multi_destinatario,
-#                 t.flag_ultima_postalizzazione,
 #                 t.flag_prodotto_estero,
 #                 t.flag_destinatario_deceduto,
 #                 t.flag_esiti_mancanti,
@@ -2500,7 +2679,7 @@ if __name__ == "__main__":
 #                         OR flag_esiti_mancanti = 1
 #                         OR controllo_documentType = 1
 #                     )
-#                     AND fine_recapito_stato IS NOT NULL
+#                     AND fine_recapito_stato_silver IS NOT NULL
 #                         THEN 'Errore rendicontazione/assenza eventi intermedi'
 #                     WHEN (
 #                         controllo_causale = 0
@@ -2527,7 +2706,6 @@ if __name__ == "__main__":
 #
 #         finale_filtrato AS (
 #             SELECT
-#                 CAST(CURRENT_DATE() AS STRING) AS data_estrazione,
 #                 CAST(CURRENT_DATE() AS STRING) AS data_prima_estrazione,
 #                 CONCAT(
 #                     FROM_TIMESTAMP(CAST(DATE_SUB(CURRENT_DATE(), PMOD(DAYOFWEEK(CURRENT_DATE()) + 5, 7)) AS TIMESTAMP), 'yyyyMMdd'),
@@ -2586,6 +2764,9 @@ if __name__ == "__main__":
 #                 pcretry_rank,
 #                 attempt_rank,
 #                 attempt_number,
+#                 tentativo_recapito_stato_silver,
+#                 tentativo_recapito_data_silver,
+#                 tentativo_recapito_rendicontazione_silver,
 #                 certificazione_recapito_stato_silver,
 #                 certificazione_recapito_data_silver,
 #                 certificazione_recapito_rendicontazione_silver,
@@ -2622,17 +2803,11 @@ if __name__ == "__main__":
 #                 cluster_mancato_feedback_analogico,
 #                 dettaglio_rendicontazione
 #             FROM finale
-#             WHERE flag_ultima_postalizzazione = 1
-#             AND (
-#                     COALESCE(certificazione_recapito_stato, '') NOT IN (
-#                         'RECRS006','RECRS013','RECRN006','RECRN013','RECAG004','RECAG013'
-#                     )
-#                     OR certificazione_recapito_stato IS NULL
-#             )
 #         )
 #
 #         SELECT *
 #         FROM finale_filtrato
-#         WHERE 1=1
-#         AND cluster_mancato_feedback_analogico = 'Oggetto con rendicontazione corretta'
+#         WHERE cluster_mancato_feedback_analogico = 'Oggetto con rendicontazione corretta'
+#         -- Filtro facoltativo per il sottoinsieme AR pre-tracker dello stock (non ricostruisce il delta):
+#         -- AND prodotto = 'AR' AND flag_tracker_attivo = 0
 #         ;
